@@ -30,7 +30,7 @@ from playwright.sync_api import sync_playwright
 
 from . import browser as browser_mod
 from . import config, qr, store_card
-from .guard import ActionNeeded, FetchError, atomic_write_json, run_main
+from .guard import ActionNeeded, FetchError, atomic_write_json, dump, fail, mask_digits, run_main
 from .probe import _click, _text, card_details, open_menu, open_qr_tab, settle, wait_for_login
 
 CARD_MENU = "CARDS"
@@ -105,15 +105,25 @@ def run() -> str:
                 raise FetchError("Could not open the credit card page.")
             settle(page)
 
-            card = card_details(_text(page))
+            text = _text(page)
+            card = card_details(text)
+            # What the page shows is always written to the run log (digit runs masked) and
+            # the page is saved (private, newest 20 kept): when a new card or a new layout
+            # leaves figures unread, the page is there to read instead of a guess.
+            print("Card page text: " + mask_digits(text[:1500]), flush=True)
+            saved = dump(page, config.OUTPUT_DIR, "card-page")
+            print(f"(card page saved to output/debug/{saved})", flush=True)
             if not card.get("last4"):
-                raise FetchError("The credit card page did not show a card number.")
+                fail(page, config.OUTPUT_DIR, "card-number", "The credit card page did not show a card number")
 
             account_id = store_card.save_card(card)
             due = card.get("totalDue", "?")
             limit = card.get("totalLimit", "?")
+            missing = [k for k in ("totalDue", "totalLimit", "availableLimit") if not card.get(k)]
+            note = (f" Not read: {', '.join(missing)}. The page text is in the run log and the page is saved in "
+                    "output/debug/.") if missing else ""
             return (f"ICICI: {card.get('cardName', 'card')} ••{card['last4']} — "
-                    f"{due} due, limit {limit} ({account_id}).")
+                    f"{due} due, limit {limit} ({account_id}).{note}")
         finally:
             # The login code is a credential: it goes whether the run
             # succeeded, failed or was cancelled.

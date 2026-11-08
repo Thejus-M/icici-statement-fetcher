@@ -36,7 +36,9 @@ def save_card(card: dict) -> str:
         "total_outstanding": card.get("totalDue", ""),
         "upcoming_payment_due": card.get("totalDue", ""),
         "unbilled_amount": card.get("spentThisCycle", "") if not _is_credit(card) else "",
-        "payment_status": "NO DUES" if _zero(card.get("totalDue")) else "AMOUNT DUE",
+        # "NO DUES" only when the page really printed a zero due. A page that printed no
+        # figure at all (a new layout) is unknown, never "no dues".
+        "payment_status": "" if not card.get("totalDue") else ("NO DUES" if _zero(card.get("totalDue")) else "AMOUNT DUE"),
         "credit_limit_total": card.get("totalLimit", ""),
         "available_limit": card.get("availableLimit", ""),
         "last_statement_amount": card.get("totalDue", ""),

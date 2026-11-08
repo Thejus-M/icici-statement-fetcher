@@ -494,11 +494,17 @@ _CARD_FIELDS = (
     ("card", re.compile(r"((?:[A-Za-z]+ ){0,3}[A-Za-z]+)\s*-\s?(\d{4})\s*₹")),
     ("number", re.compile(r"(\d{4}(?:\s+\*{4}){2}\s+\d{4})")),
     ("holder", re.compile(r"([A-Z][A-Z ]{4,30})\s+\d{4}(?:\s+\*{4})")),
-    ("minimumDue", re.compile(r"Min(?:imum)? amount due\s*₹\s?([\d,]+(?:\.\d{2})?)", re.I)),
-    ("totalDue", re.compile(r"Total amount due\s*₹\s?([\d,]+(?:\.\d{2})?)", re.I)),
+    # Wordings differ between cards and page versions, so each figure has a few
+    # spellings and the rupee mark is optional ("Rs", "INR" or nothing at all).
+    ("minimumDue", re.compile(r"Min(?:imum)?\.? (?:amount )?due\s*[:\-]?\s*(?:₹|Rs\.?|INR)?\s?([\d,]+(?:\.\d{2})?)", re.I)),
+    ("totalDue", re.compile(r"(?:Total (?:amount )?due|Total outstanding|Amount due|Outstanding (?:amount|balance))\s*[:\-]?\s*(?:₹|Rs\.?|INR)?\s?([\d,]+(?:\.\d{2})?)", re.I)),
     ("spentThisCycle", re.compile(r"Total spent\s*([+-])?\s*₹\s?([\d,]+(?:\.\d{2})?)\s*(C\.R\.|D\.R\.)?", re.I)),
-    ("availableLimit", re.compile(r"Available credit limit\s*₹\s?([\d,]+(?:\.\d{2})?)", re.I)),
+    ("availableLimit", re.compile(r"Available (?:credit )?limit\s*[:\-]?\s*(?:₹|Rs\.?|INR)?\s?([\d,]+(?:\.\d{2})?)", re.I)),
+    # The strict original first; the looser wordings only when it found nothing, and never
+    # the "Available credit limit" figure.
     ("totalLimit", re.compile(r"₹\s?([\d,]+(?:\.\d{2})?)\s*TOTAL CARD LIMIT", re.I)),
+    ("totalLimit", re.compile(r"(?:₹|Rs\.?|INR)?\s?([\d,]+(?:\.\d{2})?)\s*TOTAL (?:CARD |CREDIT )?LIMIT", re.I)),
+    ("totalLimit", re.compile(r"(?<!Available )(?:Total |Card |Credit )limit\s*[:\-]?\s*(?:₹|Rs\.?|INR)?\s?([\d,]+(?:\.\d{2})?)", re.I)),
 )
 _NO_TRANSACTIONS = re.compile(r"no transactions in this billing cycle", re.I)
 
@@ -509,6 +515,8 @@ def card_details(text: str) -> dict:
     than guessed, so the gap is visible in the printout."""
     found: dict = {}
     for name, pattern in _CARD_FIELDS:
+        if name in found and name != "card":
+            continue                      # an earlier, stricter spelling already read it
         m = pattern.search(text)
         if not m:
             continue
@@ -520,7 +528,10 @@ def card_details(text: str) -> dict:
             # "+ ₹40 C.R." is money the bank owes back, not spend.
             found["spentThisCycle"] = f"{'-' if marker == 'C.R.' else sign}₹{amount}"
         else:
-            found[name] = m.group(1) if name in ("number", "holder") else f"₹{m.group(1)}"
+            value = next((g for g in m.groups() if g), None)
+            if value is None:
+                continue
+            found[name] = value if name in ("number", "holder") else f"₹{value}"
     if _NO_TRANSACTIONS.search(text):
         found["transactionsThisCycle"] = "none"
     return found
