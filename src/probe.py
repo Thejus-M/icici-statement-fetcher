@@ -30,6 +30,7 @@ import os
 import re
 import sys
 import time
+from collections import Counter
 from collections.abc import Callable
 from datetime import date
 from pathlib import Path
@@ -584,9 +585,11 @@ _PAGE_READY_CARD = re.compile(r"-\s?\d{4}")
 _DATE_LEAF = re.compile(r"^\d{1,2} [A-Z][a-z]{2}$")
 
 _DATE_LEAVES_JS = r"""() => {
+  const rendered = e => { const r = e.getBoundingClientRect();
+    return r.width > 0 && r.height > 0 && getComputedStyle(e).visibility !== 'hidden'; };
   const DATE = /^\d{1,2} [A-Z][a-z]{2}$/;
   return [...document.querySelectorAll('body *')]
-    .filter(e => e.children.length === 0 && DATE.test((e.textContent || '').trim()) && e.getClientRects().length > 0)
+    .filter(e => e.children.length === 0 && DATE.test((e.textContent || '').trim()) && rendered(e))
     .map(e => e.textContent.trim());
 }"""
 
@@ -647,7 +650,9 @@ def _today() -> date:
 _ROWS_JS = r"""() => {
   const DATE = /^\d{1,2} [A-Z][a-z]{2}$/;
   const isDate = e => e.children.length === 0 && DATE.test((e.textContent || '').trim());
-  const leaves = [...document.querySelectorAll('body *')].filter(e => isDate(e) && e.getClientRects().length > 0);
+  const rendered = e => { const r = e.getBoundingClientRect();
+    return r.width > 0 && r.height > 0 && getComputedStyle(e).visibility !== 'hidden'; };
+  const leaves = [...document.querySelectorAll('body *')].filter(e => isDate(e) && rendered(e));
   const out = [];
   for (const d of leaves) {
     let el = d.parentElement, row = null, bare = null;
@@ -750,73 +755,296 @@ def assign_years(date_texts: list[str], today: date | None = None) -> list[date 
     return out
 
 
-def read_transactions(page, today: date | None = None) -> list[dict]:
-    """The transaction rows on screen now, newest first, each with
-    merchant, date (ISO), amount (positive), direction ('debit'/'credit'),
-    sign_certain, status and rewards."""
+def _letters(name: str) -> str:
+    return re.sub(r"[^a-z]", "", name.lower())
+
+
+def _key(row: dict) -> tuple:
+    """(day-month text, signed amount, first 8 letters of the name): the
+    same row has the same key in a pass that shows a truncated name and in
+    one that shows the full name."""
+    signed = -row["amount"] if row["direction"] == "debit" else row["amount"]
+    return (row["date_text"], round(signed, 2), _letters(row["merchant"])[:8])
+
+
+def dedupe_passes(rows: list[dict]) -> list[dict]:
+    """The page can hold the list several times over (the loader appends it
+    again, or the button was pressed twice). Split the sequence into passes
+    (a new pass starts where the first row's key, and the second's, come
+    round again), then merge them as a multiset union: per key the largest
+    count seen in any one pass, the longest name seen, and the order of the
+    longest pass. Two genuine identical rows survive; a repeat adds nothing."""
+    if not rows:
+        return []
+    keys = [_key(r) for r in rows]
+    starts = [0]
+    for i in range(1, len(rows)):
+        if keys[i] != keys[0]:
+            continue
+        if len(rows) - i >= 2 and len(rows) >= 2 and keys[i + 1] != keys[1]:
+            continue
+        starts.append(i)
+    passes = [rows[a:b] for a, b in zip(starts, starts[1:] + [len(rows)])]
+    longest = max(passes, key=len)
+    best_name: dict[tuple, str] = {}
+    count: Counter = Counter()
+    for p in passes:
+        seen: Counter = Counter()
+        for r in p:
+            k = _key(r)
+            seen[k] += 1
+            if len(r["merchant"]) > len(best_name.get(k, "")):
+                best_name[k] = r["merchant"]
+        for k, n in seen.items():
+            count[k] = max(count[k], n)
+    out, used = [], Counter()
+    for pool in (longest, *passes):          # leftovers from shorter passes go after the longest pass
+        for r in pool:
+            k = _key(r)
+            if used[k] < count[k]:
+                used[k] += 1
+                out.append({**r, "merchant": best_name[k]})
+    return out
+
+
+def _scrape(page) -> list[dict]:
     try:
         scraped = page.evaluate(_ROWS_JS)
     except PlaywrightError:
         return []
-    parsed = [(raw, parse_row(raw)) for raw in scraped]
-    dates = assign_years([raw["date"] for raw, _ in parsed], today)
+    return [row for row in (parse_row(raw) for raw in scraped) if row is not None]
+
+
+def unique_count(page) -> int:
+    return len(dedupe_passes(_scrape(page)))
+
+
+def read_transactions(page, today: date | None = None, max_age_days: int = 400) -> list[dict]:
+    """The transaction rows on screen now, newest first, each with
+    merchant, date (ISO), amount (positive), direction ('debit'/'credit'),
+    sign_certain, status and rewards. Repeated passes of the list are
+    merged first (see dedupe_passes); years are assigned afterwards."""
+    raw_rows = _scrape(page)
+    parsed = dedupe_passes(raw_rows)
+    if len(parsed) != len(raw_rows):
+        print(f"  the page held {len(raw_rows)} rows in the DOM; {len(parsed)} are unique", flush=True)
+    dates = assign_years([r["date_text"] for r in parsed], today)
+    today = today or _today()
     rows = []
-    for (raw, row), d in zip(parsed, dates):
-        if row is None or d is None:
+    for row, d in zip(parsed, dates):
+        if d is None:
             continue
+        if (today - d).days > max_age_days:
+            print(f"  note: {d.isoformat()} {row['merchant']} is {(today - d).days} days old "
+                  f"(over {max_age_days}); kept because the page lists it, check the year", flush=True)
         rows.append({**row, "date": d.isoformat()})
     return rows
 
 
 _MORE = re.compile(r"view more transactions", re.I)
+_MORE_SELECTOR = "div.viewMoreTransaction button"
+
+
+def _more_button(page):
+    """The VIEW MORE button: the real selector first, the text as fallback.
+    None when no rendered one is there."""
+    for loc in (page.locator(_MORE_SELECTOR), page.get_by_text(_MORE)):
+        try:
+            shown = loc.locator("visible=true")
+            if shown.count():
+                return shown.first
+        except PlaywrightError:
+            continue
+    return None
 
 
 def load_all_transactions(page, max_clicks: int = 40, max_age_days: int = 400) -> tuple[list[dict], bool]:
     """Reads the list, pressing VIEW MORE TRANSACTIONS until the button goes,
-    the count stops growing, `max_clicks` or the oldest row is more than
+    a press adds no UNIQUE row (the DOM count is not trusted: the page may
+    repeat the list), `max_clicks` or the oldest row is more than
     `max_age_days` old. Returns (rows, complete): complete only when the
     button went, so the whole cycle was read."""
     complete = False
     for click in range(max_clicks + 1):
-        button = page.get_by_text(_MORE).locator("visible=true")
-        try:
-            if not button.count():
-                complete = True
-                break
-        except PlaywrightError:
+        button = _more_button(page)
+        if button is None:
+            complete = True
             break
         if click == max_clicks:
+            print(f"  stopped after {max_clicks} presses of VIEW MORE", flush=True)
             break
-        leaves = date_leaves(page)
-        oldest = assign_years(leaves)[-1:] if leaves else []
-        if oldest and oldest[0] and (_today() - oldest[0]).days > max_age_days:
+        unique = read_transactions(page, max_age_days=10**6)
+        if unique and (_today() - date.fromisoformat(unique[-1]["date"])).days > max_age_days:
             break
-        before = len(leaves)
+        before = len(unique)
         if not _click(button, "VIEW MORE TRANSACTIONS"):
             break
         for _ in range(8):
             page.wait_for_timeout(1000)
-            if len(date_leaves(page)) > before:
+            if unique_count(page) > before:
                 break
         else:
-            print("  VIEW MORE added no rows; stopping", flush=True)
+            print(f"  VIEW MORE added no unique rows (still {before}); stopping", flush=True)
             break
-    return read_transactions(page), complete
+    return read_transactions(page, max_age_days=max_age_days), complete
 
 
-def dump_past_tab(page, dump, output_dir) -> str | None:
-    """Saves the PAST statements tab once so past cycles can be read next
-    time, then goes back to CURRENT. Never fails the run."""
+# --- the PAST tab ---------------------------------------------------------------
+
+def mask_keep4(text: str) -> str:
+    """Digit runs of four or more keep only their last four digits; shorter
+    runs are masked whole. Amounts, dates and account numbers do not leak."""
+    def sub(m):
+        d = m.group(0)
+        return "•" * (len(d) - 4) + d[-4:] if len(d) >= 4 else "•" * len(d)
+    return re.sub(r"\d+", sub, text)
+
+
+_TAB_TEXT_JS = "() => { const e = document.querySelector('div.tabContent'); return e ? (e.innerText || '') : null; }"
+_PAST_APPEARED_JS = """() => !!document.querySelector('div.past *, [class*=pastContent] *')"""
+_OUTLINE_JS = r"""() => {
+  const root = document.querySelector('div.tabContent');
+  if (!root) return [];
+  return [...root.querySelectorAll('*')].slice(0, 80).map(e => ({
+    tag: e.tagName.toLowerCase(),
+    cls: (typeof e.className === 'string' ? e.className : '').trim(),
+    text: (e.innerText || e.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 40),
+  }));
+}"""
+_PAST_TAB_TEXT = re.compile(r"^\s*past\s*$", re.I)
+_CURRENT_TAB_TEXT = re.compile(r"^\s*current\s*$", re.I)
+
+
+def _tab(page, pattern):
+    tab = page.locator("li.tabItem", has_text=pattern)
     try:
-        if not _click(page.get_by_text(re.compile(r"^\s*PAST\s*$")), "PAST tab"):
-            return None
-        page.wait_for_timeout(4000)
-        saved = dump(page, output_dir, "card-page-past")
-        _click(page.get_by_text(re.compile(r"^\s*CURRENT\s*$")), "CURRENT tab")
-        page.wait_for_timeout(1500)
-        return saved
-    except (PlaywrightError, PlaywrightTimeoutError):
+        if tab.count():
+            return tab.first
+        fallback = page.get_by_text(pattern)
+        return fallback.first if fallback.count() else None
+    except PlaywrightError:
         return None
+
+
+def _tab_changed(page, before) -> bool:
+    try:
+        if page.evaluate(_TAB_TEXT_JS) != before:
+            return True
+        return bool(page.evaluate(_PAST_APPEARED_JS))
+    except PlaywrightError:
+        return False
+
+
+def _wait_tab_change(page, before, seconds: float) -> bool:
+    end = time.monotonic() + seconds
+    while True:
+        if _tab_changed(page, before):
+            return True
+        if time.monotonic() >= end:
+            return False
+        page.wait_for_timeout(500)
+
+
+def _open_tab(page, pattern, what: str, waits=(7, 7, 6)) -> tuple[bool, str]:
+    """Opens a statement tab. Three ways to press the SAME located element
+    (forced click, its own el.click(), a dispatched MouseEvent), each given
+    a few seconds to change the tab content. Returns (changed, reason)."""
+    tab = _tab(page, pattern)
+    if tab is None:
+        return False, f"no {what} tab on the page"
+    try:
+        before = page.evaluate(_TAB_TEXT_JS)
+    except PlaywrightError:
+        before = None
+    try:
+        tab.scroll_into_view_if_needed(timeout=3000)
+    except (PlaywrightError, PlaywrightTimeoutError):
+        pass
+    attempts = (
+        ("click", lambda: tab.click(force=True, timeout=4000)),
+        ("el.click()", lambda: tab.evaluate_handle("el => { el.click(); return true; }", timeout=4000)),
+        ("dispatchEvent", lambda: tab.evaluate(
+            "el => el.dispatchEvent(new MouseEvent('click', {bubbles: true}))", timeout=4000)),
+    )
+    for (name, act), wait in zip(attempts, waits):
+        try:
+            act()
+        except (PlaywrightError, PlaywrightTimeoutError) as exc:
+            print(f"    {what} tab: {name} refused ({str(exc).splitlines()[0][:60]})", flush=True)
+            continue
+        if _wait_tab_change(page, before, wait):
+            print(f"    {what} tab opened by {name}", flush=True)
+            return True, ""
+        print(f"    {what} tab: {name} done, content did not change in {wait} s", flush=True)
+    return False, f"the {what} tab content did not change after 3 click attempts"
+
+
+_PERIOD = re.compile(
+    r"\d{1,2}\s+[A-Z][a-z]{2,8}\s+\d{4}|[A-Z][a-z]{2,8}\s+\d{4}|\d{1,2}/\d{1,2}/\d{2,4}|"
+    r"\d{1,2}\s+[A-Z][a-z]{2}\s*[-–to]+\s*\d{1,2}\s+[A-Z][a-z]{2}")
+_PAST_LIST_JS = r"""() => {
+  const root = document.querySelector('div.tabContent') || document.body;
+  const rendered = e => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
+  const out = {text: [], download: []};
+  for (const e of root.querySelectorAll('*')) {
+    if (!rendered(e)) continue;
+    const t = (e.innerText || '').replace(/\s+/g, ' ').trim();
+    if (!t) continue;
+    if (/download/i.test(t) && t.length <= 40 && e.children.length <= 2) out.download.push(t);
+    else if (e.children.length === 0 && t.length <= 60) out.text.push(t);
+  }
+  return out;
+}"""
+
+
+def read_past_statements(page) -> dict:
+    """Only LISTS what the PAST view shows (period labels, Download buttons)
+    into the run log. Defensive: it never raises and writes nothing else."""
+    found = {"periods": [], "downloads": []}
+    try:
+        seen = page.evaluate(_PAST_LIST_JS)
+    except PlaywrightError:
+        print("  past statements: the view could not be read", flush=True)
+        return found
+    for t in seen["text"]:
+        if _PERIOD.search(t) and t not in found["periods"]:
+            found["periods"].append(t)
+    for t in seen["download"]:
+        if t not in found["downloads"]:
+            found["downloads"].append(t)
+    print(f"  past statements seen: {len(found['periods'])} period label(s), "
+          f"{len(found['downloads'])} download control(s)", flush=True)
+    for t in found["periods"][:40]:
+        print(f"    period: {mask_keep4(t)}", flush=True)
+    for t in found["downloads"][:40]:
+        print(f"    download: {mask_keep4(t)}", flush=True)
+    return found
+
+
+def dump_past_tab(page, dump, output_dir) -> tuple[str | None, str]:
+    """Opens the PAST statements tab, saves it (private html + png), writes
+    its visible text (digits masked) and an element outline to the run log,
+    lists what read_past_statements can see, then goes back to CURRENT.
+    Returns (saved path or None, reason when None). Never fails the run."""
+    try:
+        opened, reason = _open_tab(page, _PAST_TAB_TEXT, "PAST")
+        if not opened:
+            return None, reason
+        saved = dump(page, output_dir, "card-page-past")
+        try:
+            text = page.evaluate(_TAB_TEXT_JS) or ""
+            print("  PAST tab text: " + mask_keep4(re.sub(r"\s+", " ", text))[:3000], flush=True)
+            outline = page.evaluate(_OUTLINE_JS)
+            print(f"  PAST tab outline ({len(outline)} element(s)):", flush=True)
+            for o in outline:
+                print(f"    <{o['tag']} class=\"{o['cls'][:60]}\"> {mask_keep4(o['text'])}", flush=True)
+            read_past_statements(page)
+        except PlaywrightError as exc:
+            print(f"  could not log the PAST tab text: {str(exc).splitlines()[0][:70]}", flush=True)
+        _open_tab(page, _CURRENT_TAB_TEXT, "CURRENT", waits=(4, 3, 3))
+        return saved, ""
+    except (PlaywrightError, PlaywrightTimeoutError) as exc:
+        return None, f"error: {str(exc).splitlines()[0][:70]}"
 
 
 def capture_card_statements(page, summary: dict) -> None:

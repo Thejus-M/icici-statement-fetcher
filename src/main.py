@@ -79,13 +79,22 @@ def check_transactions(card: dict, txns: list[dict], complete: bool, page_has_da
     if any(not t["sign_certain"] for t in txns):
         warnings.append("Some rows have an uncertain debit/credit direction.")
     spent = card.get("spentThisCycle", "")
-    if complete and txns and spent and not spent.startswith("-"):
-        total = float(spent.replace("₹", "").replace(",", ""))
-        debits = sum(t["amount"] for t in txns if t["direction"] == "debit")
-        ok = total == 0 and debits == 0 or (total and abs(debits - total) / total <= 0.01)
-        print(f"Check: debits read {debits:,.2f} vs Total spent {total:,.2f}: {'OK' if ok else 'MISMATCH'}", flush=True)
-        if not ok:
-            warnings.append(f"Debits read ({debits:,.2f}) differ from Total spent ({total:,.2f}).")
+    if txns and spent and not spent.startswith("-"):
+        if not complete:
+            print("Check: skipped (the whole cycle was not read)", flush=True)
+        else:
+            total = float(spent.replace("₹", "").replace(",", ""))
+            # Spend = debits minus credits such as fuel surcharge refunds. A card payment
+            # ("BBPS Payment received") is not spend, so it is left out of the sum.
+            debits = sum(t["amount"] for t in txns if t["direction"] == "debit")
+            refunds = sum(t["amount"] for t in txns
+                          if t["direction"] == "credit" and not re.search(r"payment", t["merchant"], re.I))
+            net = debits - refunds
+            ok = abs(net - total) <= 0.01
+            print(f"Check: {'OK' if ok else 'MISMATCH'}: debits {debits:,.2f} - credits {refunds:,.2f} = {net:,.2f} "
+                  f"vs Total spent {total:,.2f}", flush=True)
+            if not ok:
+                warnings.append(f"Debits minus credits ({net:,.2f}) differ from Total spent ({total:,.2f}).")
     return warnings
 
 
@@ -147,9 +156,10 @@ def run() -> str:
             txns, complete = load_all_transactions(page)
             warnings = check_transactions(card, txns, complete, page_has_dates=bool(date_leaves(page)))
             new = store_card.save_transactions(account_id, txns, card["last4"])
-            past = dump_past_tab(page, dump, config.OUTPUT_DIR)
-            print(f"(past statements tab saved to output/{past})" if past else "(past statements tab not saved)",
-                  flush=True)
+            past, why = dump_past_tab(page, dump, config.OUTPUT_DIR)
+            past_note = (f"PAST tab saved (output/{past})." if past else f"PAST tab not saved ({why}).")
+            print(f"({past_note})", flush=True)
+            print(f"Unique transactions read: {len(txns)} ({new} new). {past_note}", flush=True)
 
             due = card.get("totalDue", "?")
             limit = card.get("totalLimit", "?")
@@ -158,7 +168,7 @@ def run() -> str:
                     "output/debug/.") if missing else ""
             warn = (" Warning: " + " ".join(warnings)) if warnings else ""
             return (f"ICICI: {card.get('cardName', 'card')} ••{card['last4']} — "
-                    f"{due} due, limit {limit}, {len(txns)} transactions ({new} new).{note}{warn}")
+                    f"{due} due, limit {limit}, {len(txns)} unique transactions read ({new} new). {past_note}{note}{warn}")
         finally:
             # The login code is a credential: it goes whether the run
             # succeeded, failed or was cancelled.

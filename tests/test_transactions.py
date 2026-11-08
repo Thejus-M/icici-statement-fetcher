@@ -1,5 +1,6 @@
 """Tests for the ICICI card page: the new Platinum card's text, the
 transaction rows read off the DOM, and what is stored."""
+import json
 import sys
 from datetime import date
 from pathlib import Path
@@ -133,3 +134,121 @@ def test_check_transactions_sum_and_warnings(capsys):
     assert check_transactions(card, [_txn("A", 410)], False, True) == []   # partial read: no sum check
     assert check_transactions(card, [], True, True)                          # dates on page, none read
     assert "Transactions read: 0" in capsys.readouterr().out
+
+
+# --- the three-pass DOM, offline ------------------------------------------------
+
+_FULL = [  # (date text, name shown at first, full name, amount, credit?)
+    ("7 Nov", "THE PAPER KITCHEN -...", "THE PAPER KITCHEN -Sampletownia", "410", False),
+    ("6 Nov", "TEA PLACE -...", "TEA PLACE -EXAMPLETOWNIA", "245", False),
+    ("2 Nov", "FLIPKART INTERNET PVT L -...", "FLIPKART INTERNET PVT L -BANGALORE", "3,905", False),
+    ("27 Oct", "SAMPLE MART HYPER MARKE -...", "SAMPLE MART HYPER MARKE -Exampletownia", "1,452", False),
+    ("27 Oct", "BBPS Payment received", "BBPS Payment received", "14,213.46", True),
+    ("25 Oct", "AMAZON PAY -...", "AMAZON PAY -MUMBAI", "1,100", False),
+    ("24 Oct", "FUEL SURCHARGES -...", "FUEL SURCHARGES -REVERSAL", "20.87", True),
+    ("23 Oct", "ZOMATO -...", "ZOMATO -GURGAON", "790.50", False),
+    ("22 Oct", "UBER -...", "UBER -BANGALORE", "750", False),
+    ("21 Oct", "IRCTC -...", "IRCTC -NEW DELHI", "500", False),
+    ("20 Oct", "SWIGGY -...", "SWIGGY -BANGALORE", "400", False),
+    ("20 Oct", "SWIGGY -...", "SWIGGY -BANGALORE", "400", False),   # a genuine identical pair
+    ("19 Oct", "NETFLIX -...", "NETFLIX -MUMBAI", "500.18", False),
+    ("18 Oct", "SPOTIFY -...", "SPOTIFY -STOCKHOLM", "350", False),
+    ("17 Oct", "BOOKMYSHOW -...", "BOOKMYSHOW -MUMBAI", "300", False),
+    ("17 Oct", "CHAIPOINT -...", "CHAIPOINT -KOCHI", "515.00", False),
+]
+
+
+def _row_html(d, name, amount, credit):
+    colour = "rgb(22, 163, 74)" if credit else "rgb(220, 38, 38)"
+    status = "Received" if credit else "Billed"
+    return (f'<div class="r"><div><div>{name}</div><div>{status} • Rewards: 0</div></div>'
+            f'<div><span>{d}</span><span style="color: {colour}">₹{amount}</span></div></div>')
+
+
+def _three_pass_html(clicks_repeat=True):
+    short = "".join(_row_html(d, n, a, c) for d, n, _, a, c in _FULL[:5])
+    full = "".join(_row_html(d, f, a, c) for d, _, f, a, c in _FULL)
+    return f"""<html><body><div id="list">{short}</div>
+<div id="hidden" style="display:none">{full}</div>
+<div class="viewMoreTransaction"><button id="more">VIEW MORE TRANSACTIONS</button></div>
+<script>
+window.clicks = 0;
+document.getElementById('more').addEventListener('click', () => {{
+  window.clicks = (window.clicks || 0) + 1;
+  document.getElementById('list').insertAdjacentHTML('beforeend', {json.dumps(full)});
+}});
+</script></body></html>"""
+
+
+def test_dedupe_passes_multiset_union():
+    def r(d, name, amt=10.0, direction="debit"):
+        return {"date_text": d, "merchant": name, "amount": amt, "direction": direction}
+    first = [r("7 Nov", "ALPHA SHOPPING"), r("6 Nov", "BRAVO SHOPPING")]
+    full = [r("7 Nov", "ALPHA SHOPPING -Place"), r("6 Nov", "BRAVO SHOPPING"), r("5 Nov", "CHARLIE SHOPPING"), r("5 Nov", "CHARLIE SHOPPING")]
+    out = probe.dedupe_passes(first + full + full)
+    assert [(x["date_text"], x["merchant"]) for x in out] == [
+        ("7 Nov", "ALPHA SHOPPING -Place"), ("6 Nov", "BRAVO SHOPPING"), ("5 Nov", "CHARLIE SHOPPING"), ("5 Nov", "CHARLIE SHOPPING")]
+    # two identical rows at the very top are genuine, not a new pass
+    top = [r("7 Nov", "X"), r("7 Nov", "X"), r("6 Nov", "Y")]
+    assert len(probe.dedupe_passes(top)) == 3
+    assert probe.dedupe_passes([]) == []
+
+
+def test_three_pass_dom_gives_16_rows_in_2026(page):
+    page.set_content(_three_pass_html())
+    page.click("#more")
+    page.click("#more")                       # DOM now holds 5 + 16 + 16 rows
+    rows = read_transactions(page, today=date(2026, 11, 8))
+    assert len(rows) == 16
+    assert all(r["date"].startswith("2026-") for r in rows)
+    assert rows[0]["merchant"] == "THE PAPER KITCHEN -Sampletownia"
+    assert sum(r["merchant"].startswith("SWIGGY") for r in rows) == 2
+
+
+def test_load_all_stops_when_unique_count_does_not_grow(page, capsys):
+    page.set_content(_three_pass_html())
+    rows, complete = probe.load_all_transactions(page)
+    assert len(rows) == 16 and all(r["date"].startswith("2026-") for r in rows)
+    assert page.evaluate("window.clicks") == 2     # second press added nothing: no third
+    assert complete is False                              # the button never went
+    txns = [r for r in rows]
+    card = {"spentThisCycle": "₹11,596.81"}
+    assert check_transactions(card, txns, True, True) == []
+    assert "Check: OK" in capsys.readouterr().out
+    warn = check_transactions({"spentThisCycle": "₹1,000.00"}, txns, True, True)
+    assert warn and "differ" in warn[0]
+
+
+def test_old_rows_get_a_log_line(page, capsys):
+    page.set_content(_three_pass_html())
+    read_transactions(page, today=date(2026, 11, 8), max_age_days=10)
+    assert "days old" in capsys.readouterr().out
+
+
+PAST_HTML = """<html><body><div class="statementContainer"><div class="tabbarContainer"><ul class="tabbar">
+<li class="tabItem" id="cur">Current</li><li class="tabItem" id="past">Past</li><li class="tabItem">EMI Status</li></ul></div>
+<div class="tabContent"><div class="current">Billing cycle 13 Oct</div></div></div>
+<script>
+document.getElementById('past').addEventListener('click', () => {
+  document.querySelector('.tabContent').innerHTML =
+    '<div class="past"><div class="pastRow"><span>Oct 2026</span><button>Download</button></div></div>'; });
+document.getElementById('cur').addEventListener('click', () => {
+  document.querySelector('.tabContent').innerHTML = '<div class="current">Billing cycle 13 Oct</div>'; });
+</script></body></html>"""
+
+
+def test_past_tab_opens_saves_and_lists(page, tmp_path, capsys):
+    page.set_content(PAST_HTML)
+    saved_calls = []
+    saved, why = probe.dump_past_tab(page, lambda pg, d, step: saved_calls.append(step) or "debug/x.html", tmp_path)
+    out = capsys.readouterr().out
+    assert saved == "debug/x.html" and why == "" and saved_calls == ["card-page-past"]
+    assert "PAST tab text" in out and "PAST tab outline" in out
+    assert "period: Oct 2026" in out and "download: Download" in out
+    assert "Billing cycle" in page.inner_text("div.tabContent")      # back on CURRENT
+
+
+def test_past_tab_missing_gives_a_reason(page, tmp_path):
+    page.set_content("<html><body><div class='tabContent'>x</div></body></html>")
+    saved, why = probe.dump_past_tab(page, lambda *a: "x", tmp_path)
+    assert saved is None and "no PAST tab" in why
