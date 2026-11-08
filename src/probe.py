@@ -31,6 +31,7 @@ import re
 import sys
 import time
 from collections.abc import Callable
+from datetime import date
 from pathlib import Path
 
 from playwright.sync_api import Error as PlaywrightError
@@ -488,10 +489,9 @@ def wait_for_login(page, on_qr: Callable[[Path], None] | None = None,
 #    Total spent + ₹40 C.R. Total amount due ₹0
 #    Available credit limit ₹1,50,040 … ₹1,50,000 TOTAL CARD LIMIT"
 _CARD_FIELDS = (
-    # Up to three words before "-7707 ₹". The all-caps nav sits right in
-    # front of it ("… CUSTOMER SERVICE Classic RuPay -7707 ₹ 0"), so
-    # uppercase words are dropped and the card's own title-case name kept.
-    ("card", re.compile(r"((?:[A-Za-z]+ ){0,3}[A-Za-z]+)\s*-\s?(\d{4})\s*₹")),
+    # The card's name and last four are read by _read_card(), not a pattern:
+    # the name is whatever title-case words (and acronyms such as ICICI or
+    # VISA) sit in front of "-8808", with the all-caps nav dropped.
     ("number", re.compile(r"(\d{4}(?:\s+\*{4}){2}\s+\d{4})")),
     ("holder", re.compile(r"([A-Z][A-Z ]{4,30})\s+\d{4}(?:\s+\*{4})")),
     # Wordings differ between cards and page versions, so each figure has a few
@@ -509,21 +509,39 @@ _CARD_FIELDS = (
 _NO_TRANSACTIONS = re.compile(r"no transactions in this billing cycle", re.I)
 
 
+# Capitals that belong to a card's name; any other all-caps word in front of
+# it is the page's nav ("CUSTOMER SERVICE Classic RuPay -7707").
+_NAME_ACRONYMS = {"ICICI", "VISA", "HDFC", "SBI", "AXIS", "UPI", "RUPAY", "MASTERCARD", "AMEX", "NFC"}
+_CARD_LAST4 = re.compile(r"(?<![\d*])-\s?(\d{4})(?!\d)")
+
+
+def _read_card(text: str) -> dict:
+    """"Platinum ICICI Bank VISA -8808 ₹ 0", "Platinum ... -8808" (the chip
+    cut by CSS) and "Classic RuPay -7707 ₹ 0" -> name and last four."""
+    for m in _CARD_LAST4.finditer(text):
+        before = re.sub(r"(?:\.{2,}|…)\s*$", "", text[:m.start()].rstrip()).split()
+        words: list[str] = []
+        for word in reversed(before[-8:]):
+            if not word.isalpha() or (word.isupper() and word not in _NAME_ACRONYMS):
+                break
+            words.append(word)
+        if words:
+            return {"cardName": " ".join(reversed(words)), "last4": m.group(1)}
+    return {}
+
+
 def card_details(text: str) -> dict:
     """The card's figures, read out of the page's visible text. Only what
     is actually there — a field the page did not print is left out rather
     than guessed, so the gap is visible in the printout."""
-    found: dict = {}
+    found: dict = _read_card(text)
     for name, pattern in _CARD_FIELDS:
-        if name in found and name != "card":
+        if name in found:
             continue                      # an earlier, stricter spelling already read it
         m = pattern.search(text)
         if not m:
             continue
-        if name == "card":
-            words = [w for w in m.group(1).split() if not w.isupper()]
-            found["cardName"], found["last4"] = " ".join(words) or m.group(1), m.group(2)
-        elif name == "spentThisCycle":
+        if name == "spentThisCycle":
             sign, amount, marker = m.group(1) or "", m.group(2), (m.group(3) or "").upper()
             # "+ ₹40 C.R." is money the bank owes back, not spend.
             found["spentThisCycle"] = f"{'-' if marker == 'C.R.' else sign}₹{amount}"
@@ -532,6 +550,8 @@ def card_details(text: str) -> dict:
             if value is None:
                 continue
             found[name] = value if name in ("number", "holder") else f"₹{value}"
+    if "last4" not in found and found.get("number"):
+        found["last4"] = found["number"][-4:]       # the masked number ends in the last four
     if _NO_TRANSACTIONS.search(text):
         found["transactionsThisCycle"] = "none"
     return found
@@ -553,6 +573,250 @@ def settle(page, seconds: float = 8.0) -> None:
     except (PlaywrightError, PlaywrightTimeoutError):
         pass
     page.wait_for_timeout(2500)
+
+
+# --- the card page fills in in stages -------------------------------------------
+# A fixed pause read the page while it still showed only the nav. These wait
+# for the content itself.
+
+_PAGE_READY_FIGURE = re.compile(r"Total amount due|Available credit limit", re.I)
+_PAGE_READY_CARD = re.compile(r"-\s?\d{4}")
+_DATE_LEAF = re.compile(r"^\d{1,2} [A-Z][a-z]{2}$")
+
+_DATE_LEAVES_JS = r"""() => {
+  const DATE = /^\d{1,2} [A-Z][a-z]{2}$/;
+  return [...document.querySelectorAll('body *')]
+    .filter(e => e.children.length === 0 && DATE.test((e.textContent || '').trim()) && e.getClientRects().length > 0)
+    .map(e => e.textContent.trim());
+}"""
+
+
+def date_leaves(page) -> list[str]:
+    try:
+        return page.evaluate(_DATE_LEAVES_JS)
+    except PlaywrightError:
+        return []
+
+
+def wait_for_card_page(page, timeout: float = 45.0, poll: float = 1.0) -> bool:
+    """Until the page shows a figure label and a card number. Prints what
+    happened; returns whether the content arrived."""
+    start = time.monotonic()
+    while True:
+        text = _text(page)
+        if _PAGE_READY_FIGURE.search(text) and _PAGE_READY_CARD.search(text):
+            print(f"  card page content ready after {time.monotonic() - start:.0f} s", flush=True)
+            return True
+        if time.monotonic() - start >= timeout:
+            print(f"  the card page was still empty after {timeout:.0f} s", flush=True)
+            return False
+        page.wait_for_timeout(int(poll * 1000))
+
+
+def wait_for_transactions(page, timeout: float = 15.0, poll: float = 1.0) -> bool:
+    """Until the first transaction row (a date leaf) or the page's own
+    "no transactions" text is there."""
+    start = time.monotonic()
+    while True:
+        if date_leaves(page) or _NO_TRANSACTIONS.search(_text(page)):
+            return True
+        if time.monotonic() - start >= timeout:
+            print(f"  no transaction row appeared within {timeout:.0f} s", flush=True)
+            return False
+        page.wait_for_timeout(int(poll * 1000))
+
+
+# --- transactions ---------------------------------------------------------------
+
+_MONTHS = {m: i for i, m in enumerate(
+    ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"], 1)}
+_STATUS_WORDS = ("Unbilled", "Billed", "Received", "Pending")
+_AMOUNT = re.compile(r"([+\-−–])?\s*₹\s*([\d,]+(?:\.\d+)?)")
+_REWARDS = re.compile(r"Rewards\s*:?\s*([+\-]?\s*\d+)", re.I)
+_CREDIT_NAME = re.compile(r"received|payment", re.I)
+
+
+def _today() -> date:
+    return date.today()
+
+
+# Each transaction row, found by structure: a leaf holding "7 Nov", then the
+# nearest ancestor with exactly one such leaf, a rupee amount and the
+# status/rewards line (else the nearest with just the amount). Class names
+# are not used. The amount's own computed colour carries the direction.
+_ROWS_JS = r"""() => {
+  const DATE = /^\d{1,2} [A-Z][a-z]{2}$/;
+  const isDate = e => e.children.length === 0 && DATE.test((e.textContent || '').trim());
+  const leaves = [...document.querySelectorAll('body *')].filter(e => isDate(e) && e.getClientRects().length > 0);
+  const out = [];
+  for (const d of leaves) {
+    let el = d.parentElement, row = null, bare = null;
+    while (el && el !== document.body) {
+      const n = [...el.querySelectorAll('*')].filter(isDate).length;
+      if (n > 1) break;
+      const t = el.innerText || '';
+      if (n === 1 && t.includes('₹')) {
+        // the date and amount often share a small wrapper that lacks the name:
+        // keep climbing until the status / rewards line is inside too
+        if (/Rewards|Unbilled|Billed|Received|Pending/i.test(t)) { row = el; break; }
+        bare = bare || el;
+      }
+      el = el.parentElement;
+    }
+    row = row || bare;
+    if (!row) continue;
+    const amounts = [...row.querySelectorAll('*')].filter(
+      e => (e.textContent || '').includes('₹') && ![...e.children].some(c => (c.textContent || '').includes('₹')));
+    const a = amounts[0];
+    out.push({
+      date: d.textContent.trim(),
+      lines: (row.innerText || '').split('\n').map(s => s.trim()).filter(Boolean),
+      color: a ? getComputedStyle(a).color : '',
+    });
+  }
+  return out;
+}"""
+
+
+def _rgb(color: str):
+    m = re.match(r"rgba?\(\s*(\d+)[ ,]+(\d+)[ ,]+(\d+)", color or "")
+    return tuple(int(x) for x in m.groups()) if m else None
+
+
+def _colour_direction(color: str) -> str | None:
+    """red-ish (r > g) = debit, green-ish (g > r) = credit, grey = None."""
+    rgb = _rgb(color)
+    if not rgb or rgb[0] == rgb[1]:
+        return None
+    return "debit" if rgb[0] > rgb[1] else "credit"
+
+
+def parse_row(raw: dict) -> dict | None:
+    """One scraped row ({date, lines, color}) -> merchant, amount (positive),
+    direction and the rest. None when it has no readable amount."""
+    lines = raw.get("lines") or []
+    amount_line = next((l for l in lines if "₹" in l), None)
+    m = _AMOUNT.search(amount_line or "")
+    if not m:
+        return None
+    sign, amount = m.group(1) or "", float(m.group(2).replace(",", ""))
+    if not sign:                                      # a sign printed on a line of its own
+        i = lines.index(amount_line)
+        if i and lines[i - 1] in ("+", "-", "−", "–"):
+            sign = lines[i - 1]
+    status = next((w for l in lines for w in _STATUS_WORDS if re.search(rf"\b{w}\b", l, re.I)), "")
+    status = status.capitalize()
+    r = next((_REWARDS.search(l) for l in lines if "rewards" in l.lower()), None)
+    rewards = int(re.sub(r"\s+", "", r.group(1))) if r else None
+    name = next((l for l in lines if l != raw.get("date") and "₹" not in l and "rewards" not in l.lower()
+                 and l not in ("+", "-", "−", "–") and not _DATE_LEAF.match(l)
+                 and l.capitalize() not in _STATUS_WORDS), "")
+    name = re.sub(r"\s*(?:-\s*)?(?:\.{3}|…)\s*$", "", name).strip()
+    by_colour = _colour_direction(raw.get("color", ""))
+    by_words = "credit" if (status == "Received" or _CREDIT_NAME.search(name) or sign == "+") else "debit"
+    if by_colour is None:
+        direction, certain = by_words, False
+    elif by_colour == by_words:
+        direction, certain = by_colour, True
+    else:                                             # the signals disagree: the status word decides
+        direction, certain = ("credit" if status == "Received" else "debit"), False
+    return {"merchant": name, "date_text": raw["date"], "amount": amount, "direction": direction,
+            "sign_certain": certain, "sign": sign, "status": status, "rewards": rewards, "color": raw.get("color", "")}
+
+
+def assign_years(date_texts: list[str], today: date | None = None) -> list[date | None]:
+    """"7 Nov" has no year. The list is newest first: start from this year
+    (a date still ahead of today is last year's); when the month number goes
+    up while walking down the list, the year drops by one."""
+    today = today or _today()
+    year, prev_month, out = today.year, None, []
+    for text in date_texts:
+        day_s, mon = text.split()
+        month = _MONTHS.get(mon)
+        if month is None:
+            out.append(None)
+            continue
+        if prev_month is not None and month > prev_month:
+            year -= 1
+        try:
+            d = date(year, month, int(day_s))
+            if prev_month is None and d > today:
+                year -= 1
+                d = date(year, month, int(day_s))
+        except ValueError:
+            d = None
+        prev_month = month
+        out.append(d)
+    return out
+
+
+def read_transactions(page, today: date | None = None) -> list[dict]:
+    """The transaction rows on screen now, newest first, each with
+    merchant, date (ISO), amount (positive), direction ('debit'/'credit'),
+    sign_certain, status and rewards."""
+    try:
+        scraped = page.evaluate(_ROWS_JS)
+    except PlaywrightError:
+        return []
+    parsed = [(raw, parse_row(raw)) for raw in scraped]
+    dates = assign_years([raw["date"] for raw, _ in parsed], today)
+    rows = []
+    for (raw, row), d in zip(parsed, dates):
+        if row is None or d is None:
+            continue
+        rows.append({**row, "date": d.isoformat()})
+    return rows
+
+
+_MORE = re.compile(r"view more transactions", re.I)
+
+
+def load_all_transactions(page, max_clicks: int = 40, max_age_days: int = 400) -> tuple[list[dict], bool]:
+    """Reads the list, pressing VIEW MORE TRANSACTIONS until the button goes,
+    the count stops growing, `max_clicks` or the oldest row is more than
+    `max_age_days` old. Returns (rows, complete): complete only when the
+    button went, so the whole cycle was read."""
+    complete = False
+    for click in range(max_clicks + 1):
+        button = page.get_by_text(_MORE).locator("visible=true")
+        try:
+            if not button.count():
+                complete = True
+                break
+        except PlaywrightError:
+            break
+        if click == max_clicks:
+            break
+        leaves = date_leaves(page)
+        oldest = assign_years(leaves)[-1:] if leaves else []
+        if oldest and oldest[0] and (_today() - oldest[0]).days > max_age_days:
+            break
+        before = len(leaves)
+        if not _click(button, "VIEW MORE TRANSACTIONS"):
+            break
+        for _ in range(8):
+            page.wait_for_timeout(1000)
+            if len(date_leaves(page)) > before:
+                break
+        else:
+            print("  VIEW MORE added no rows; stopping", flush=True)
+            break
+    return read_transactions(page), complete
+
+
+def dump_past_tab(page, dump, output_dir) -> str | None:
+    """Saves the PAST statements tab once so past cycles can be read next
+    time, then goes back to CURRENT. Never fails the run."""
+    try:
+        if not _click(page.get_by_text(re.compile(r"^\s*PAST\s*$")), "PAST tab"):
+            return None
+        page.wait_for_timeout(4000)
+        saved = dump(page, output_dir, "card-page-past")
+        _click(page.get_by_text(re.compile(r"^\s*CURRENT\s*$")), "CURRENT tab")
+        page.wait_for_timeout(1500)
+        return saved
+    except (PlaywrightError, PlaywrightTimeoutError):
+        return None
 
 
 def capture_card_statements(page, summary: dict) -> None:

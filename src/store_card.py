@@ -5,13 +5,55 @@ spent, and the limits. That maps onto the same `card_cycles` row every
 HDFC card uses, so the widget shows an ICICI card beside them with no
 special case — the account id carries the bank.
 
-Transactions are not written here. This profile has no linked bank
-account and the card had none this cycle; when it does, they go through
-store.ingest.upsert_rows like every other bank's.
+The card's transactions go through store.ingest.upsert_rows like every
+other bank's: upserts only, nothing is ever deleted, and an empty read
+writes nothing.
 """
 from __future__ import annotations
 
+import hashlib
+from collections import Counter
+
 from . import store
+
+
+def _network(card_name: str | None) -> str | None:
+    name = (card_name or "").lower()
+    return "VISA" if "visa" in name else "RUPAY" if "rupay" in name else None
+
+
+def to_rows(txns: list[dict], last4: str) -> list[dict]:
+    """probe.read_transactions() rows -> the database's row shape (see
+    HDFC's _rows). Amounts are rupees, negative for money out. An id is the
+    hash of card, date, merchant, signed amount and which of the identical
+    rows of that day it is, so it is the same on every run."""
+    seen: Counter = Counter()
+    rows = []
+    for k, t in enumerate(txns):
+        amount = -t["amount"] if t["direction"] == "debit" else t["amount"]
+        key = (t["date"], t["merchant"], f"{amount:.2f}")
+        occurrence = seen[key]
+        seen[key] += 1
+        digest = hashlib.sha256("|".join(["ICICI", last4, *key, str(occurrence)]).encode("utf-8")).hexdigest()[:16]
+        rows.append({
+            "id": f"icici-{digest}",
+            "date": t["date"],
+            "merchant": t["merchant"],
+            "amount": amount,
+            "currency": "INR",
+            "status": "unsettled" if t.get("status") in ("Unbilled", "Pending") else "settled",
+            "rawStatementRowId": f"icici-{digest}",
+            "seq": len(txns) - k,
+        })
+    return rows
+
+
+def save_transactions(account_id: str, txns: list[dict], last4: str) -> int:
+    """Returns how many rows were new. Nothing read means nothing written."""
+    rows = to_rows(txns, last4)
+    if not rows:
+        return 0
+    return store.ingest.upsert_rows(store.conn(), account_id, rows)
 
 
 def save_card(card: dict) -> str:
@@ -22,7 +64,8 @@ def save_card(card: dict) -> str:
         raise ValueError("the card's last four digits are missing; nothing was saved")
 
     conn = store.conn()
-    account_id = store.ingest.ensure_account(conn, "ICICI", "credit", last4, network="RUPAY")
+    account_id = store.ingest.ensure_account(conn, "ICICI", "credit", last4,
+                                          network=_network(card.get("cardName")))
     if card.get("cardName"):
         with store.db.write(conn):
             conn.execute("UPDATE accounts SET display_name = ? WHERE id = ? AND display_name IS NULL",

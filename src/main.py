@@ -9,10 +9,9 @@ What it saves, and what it does not:
   * The card — name, last four, amount due, spend this cycle, limit and
     available limit — as a `card_cycles` row, the same shape the HDFC
     cards use, so the widget shows it in BILLS with no special case.
-  * No transactions. This profile has no linked bank account, and the
-    card's page says "no transactions in this billing cycle". When there
-    are some, they go through store.ingest.upsert_rows like every other
-    bank's rows.
+  * The card's transactions (CURRENT list, every "VIEW MORE" pressed),
+    through store.ingest.upsert_rows like every other bank's rows. Upserts
+    only. The PAST tab is saved as a page dump for a later iteration.
 
 Two things learnt the hard way and encoded here: never page.goto() an
 in-app route once logged in (ICICI ends the session, as HDFC does), and
@@ -31,7 +30,8 @@ from playwright.sync_api import sync_playwright
 from . import browser as browser_mod
 from . import config, qr, store_card
 from .guard import ActionNeeded, FetchError, atomic_write_json, dump, fail, mask_digits, run_main
-from .probe import _click, _text, card_details, open_menu, open_qr_tab, settle, wait_for_login
+from .probe import (_click, _text, card_details, dump_past_tab, load_all_transactions, open_menu, open_qr_tab,
+                    date_leaves, wait_for_card_page, wait_for_login, wait_for_transactions)
 
 CARD_MENU = "CARDS"
 CARD_ITEM = re.compile(r"credit card", re.I)
@@ -62,6 +62,31 @@ def write_status(stage: str, message: str = "", qr: str = "", card: str = "", st
         "updated": datetime.now().isoformat(timespec="milliseconds"),
     }, mode=0o644)
     print(f"  [{stage}] {message}", flush=True)
+
+
+def check_transactions(card: dict, txns: list[dict], complete: bool, page_has_dates: bool) -> list[str]:
+    """Sanity checks, printed to the run log. A mismatch is a warning in the
+    done message, never an error. Also prints up to 10 parsed rows so they
+    can be compared with the page."""
+    warnings: list[str] = []
+    print(f"Transactions read: {len(txns)} (whole cycle read: {'yes' if complete else 'no'})", flush=True)
+    for t in txns[:10]:
+        signed = -t["amount"] if t["direction"] == "debit" else t["amount"]
+        flag = "" if t["sign_certain"] else "  [direction not certain]"
+        print(f"  {t['date']}  {t['merchant']}  {signed:+,.2f}  {t['status'] or '?'}{flag}", flush=True)
+    if page_has_dates and not txns:
+        warnings.append("The page shows transaction dates but none were read.")
+    if any(not t["sign_certain"] for t in txns):
+        warnings.append("Some rows have an uncertain debit/credit direction.")
+    spent = card.get("spentThisCycle", "")
+    if complete and txns and spent and not spent.startswith("-"):
+        total = float(spent.replace("₹", "").replace(",", ""))
+        debits = sum(t["amount"] for t in txns if t["direction"] == "debit")
+        ok = total == 0 and debits == 0 or (total and abs(debits - total) / total <= 0.01)
+        print(f"Check: debits read {debits:,.2f} vs Total spent {total:,.2f}: {'OK' if ok else 'MISMATCH'}", flush=True)
+        if not ok:
+            warnings.append(f"Debits read ({debits:,.2f}) differ from Total spent ({total:,.2f}).")
+    return warnings
 
 
 def run() -> str:
@@ -103,7 +128,9 @@ def run() -> str:
                 raise FetchError("No credit card entry in the CARDS menu.")
             if not _click(page.get_by_text(re.compile(rf"^\s*{re.escape(target)}\s*$", re.I)), target):
                 raise FetchError("Could not open the credit card page.")
-            settle(page)
+            # The page fills in in stages: wait for its content, not for a fixed time.
+            if wait_for_card_page(page):
+                wait_for_transactions(page)
 
             text = _text(page)
             card = card_details(text)
@@ -112,18 +139,26 @@ def run() -> str:
             # leaves figures unread, the page is there to read instead of a guess.
             print("Card page text: " + mask_digits(text[:1500]), flush=True)
             saved = dump(page, config.OUTPUT_DIR, "card-page")
-            print(f"(card page saved to output/debug/{saved})", flush=True)
+            print(f"(card page saved to output/{saved})", flush=True)
             if not card.get("last4"):
                 fail(page, config.OUTPUT_DIR, "card-number", "The credit card page did not show a card number")
 
             account_id = store_card.save_card(card)
+            txns, complete = load_all_transactions(page)
+            warnings = check_transactions(card, txns, complete, page_has_dates=bool(date_leaves(page)))
+            new = store_card.save_transactions(account_id, txns, card["last4"])
+            past = dump_past_tab(page, dump, config.OUTPUT_DIR)
+            print(f"(past statements tab saved to output/{past})" if past else "(past statements tab not saved)",
+                  flush=True)
+
             due = card.get("totalDue", "?")
             limit = card.get("totalLimit", "?")
             missing = [k for k in ("totalDue", "totalLimit", "availableLimit") if not card.get(k)]
             note = (f" Not read: {', '.join(missing)}. The page text is in the run log and the page is saved in "
                     "output/debug/.") if missing else ""
+            warn = (" Warning: " + " ".join(warnings)) if warnings else ""
             return (f"ICICI: {card.get('cardName', 'card')} ••{card['last4']} — "
-                    f"{due} due, limit {limit} ({account_id}).{note}")
+                    f"{due} due, limit {limit}, {len(txns)} transactions ({new} new).{note}{warn}")
         finally:
             # The login code is a credential: it goes whether the run
             # succeeded, failed or was cancelled.
