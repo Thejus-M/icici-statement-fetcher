@@ -156,6 +156,7 @@ def run() -> str:
             txns, complete = load_all_transactions(page)
             warnings = check_transactions(card, txns, complete, page_has_dates=bool(date_leaves(page)))
             new = store_card.save_transactions(account_id, txns, card["last4"])
+            store_card.save_card(card, txns)        # second write: the unbilled spend, now the rows are known
             past, why = dump_past_tab(page, dump, config.OUTPUT_DIR)
             past_note = (f"PAST tab saved (output/{past})." if past else f"PAST tab not saved ({why}).")
             print(f"({past_note})", flush=True)

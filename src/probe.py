@@ -498,7 +498,7 @@ _CARD_FIELDS = (
     # Wordings differ between cards and page versions, so each figure has a few
     # spellings and the rupee mark is optional ("Rs", "INR" or nothing at all).
     ("minimumDue", re.compile(r"Min(?:imum)?\.? (?:amount )?due\s*[:\-]?\s*(?:₹|Rs\.?|INR)?\s?([\d,]+(?:\.\d{2})?)", re.I)),
-    ("totalDue", re.compile(r"(?:Total (?:amount )?due|Total outstanding|Amount due|Outstanding (?:amount|balance))\s*[:\-]?\s*(?:₹|Rs\.?|INR)?\s?([\d,]+(?:\.\d{2})?)", re.I)),
+    ("totalDue", re.compile(r"(?<!Min )(?<!Min\. )(?<!Minimum )(?:Total (?:amount )?due|Total outstanding|Amount due|Outstanding (?:amount|balance))\s*[:\-]?\s*(?:₹|Rs\.?|INR)?\s?([\d,]+(?:\.\d{2})?)", re.I)),
     ("spentThisCycle", re.compile(r"Total spent\s*([+-])?\s*₹\s?([\d,]+(?:\.\d{2})?)\s*(C\.R\.|D\.R\.)?", re.I)),
     ("availableLimit", re.compile(r"Available (?:credit )?limit\s*[:\-]?\s*(?:₹|Rs\.?|INR)?\s?([\d,]+(?:\.\d{2})?)", re.I)),
     # The strict original first; the looser wordings only when it found nothing, and never
@@ -508,6 +508,7 @@ _CARD_FIELDS = (
     ("totalLimit", re.compile(r"(?<!Available )(?:Total |Card |Credit )limit\s*[:\-]?\s*(?:₹|Rs\.?|INR)?\s?([\d,]+(?:\.\d{2})?)", re.I)),
 )
 _NO_TRANSACTIONS = re.compile(r"no transactions in this billing cycle", re.I)
+_DUE_IN = re.compile(r"DUE IN\s+\d+\s+days?\s+([A-Za-z]{3})[A-Za-z]*\.?\s+(\d{1,2}),?\s+(\d{4})", re.I)
 
 
 # Capitals that belong to a card's name; any other all-caps word in front of
@@ -555,6 +556,9 @@ def card_details(text: str) -> dict:
         found["last4"] = found["number"][-4:]       # the masked number ends in the last four
     if _NO_TRANSACTIONS.search(text):
         found["transactionsThisCycle"] = "none"
+    due = _DUE_IN.search(text)
+    if due:                               # "DUE IN 17 days Nov 30, 2026" -> the wording bill_dates() reads
+        found["dueText"] = f"Due on {int(due.group(2))} {due.group(1).title()} {due.group(3)}"
     return found
 
 

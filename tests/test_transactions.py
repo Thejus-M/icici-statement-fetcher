@@ -252,3 +252,17 @@ def test_past_tab_missing_gives_a_reason(page, tmp_path):
     page.set_content("<html><body><div class='tabContent'>x</div></body></html>")
     saved, why = probe.dump_past_tab(page, lambda *a: "x", tmp_path)
     assert saved is None and "no PAST tab" in why
+
+
+def test_minimum_due_is_not_read_as_the_total_due():
+    text = ("Platinum ... -8808 ₹17,245.50 DUE IN 17 days Nov 30, 2026 Min amount due ₹862 Pay Now "
+            "CARD ANALYSIS Total spent ₹17,245.50 Total amount due ₹17,245.50 Available credit limit ₹1,32,754.50 "
+            "You have no transactions in this billing cycle.")
+    card = card_details(text)
+    assert card["totalDue"] == "₹17,245.50"
+    assert card["minimumDue"] == "₹862"
+    assert card["dueText"] == "Due on 30 Nov 2026"
+    assert card["transactionsThisCycle"] == "none"
+    # the same figures with the minimum printed after the total
+    swapped = card_details("Total amount due ₹17,245.50 Min amount due ₹862")
+    assert (swapped["totalDue"], swapped["minimumDue"]) == ("₹17,245.50", "₹862")

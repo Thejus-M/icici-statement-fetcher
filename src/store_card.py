@@ -12,6 +12,7 @@ writes nothing.
 from __future__ import annotations
 
 import hashlib
+import re
 from collections import Counter
 
 from . import store
@@ -56,9 +57,30 @@ def save_transactions(account_id: str, txns: list[dict], last4: str) -> int:
     return store.ingest.upsert_rows(store.conn(), account_id, rows)
 
 
-def save_card(card: dict) -> str:
-    """`card` is what probe.card_details() read off the page. Returns the
-    account id it wrote."""
+def _unbilled(card: dict, txns: list[dict] | None) -> str:
+    """This cycle's spend that is not on a bill yet, as the page prints money ("₹1,234.50").
+    The page's "Total spent" is NOT it: after a bill is generated it equals the bill. Only the rows
+    the card page marks Unbilled/Pending count; a page that says there are no transactions in the
+    cycle means 0. Returns "" when it cannot be told (rows not read yet)."""
+    if card.get("transactionsThisCycle") == "none":
+        return "\u20b90"
+    if txns is None:
+        return ""
+    paise = 0
+    for t in txns:
+        if t.get("status") not in ("Unbilled", "Pending"):
+            continue
+        if t["direction"] == "debit":
+            paise += round(t["amount"] * 100)
+        elif not re.search(r"payment", t["merchant"], re.I):      # a refund lowers the spend
+            paise -= round(t["amount"] * 100)
+    return "\u20b9{:,.2f}".format(max(paise, 0) / 100)
+
+
+def save_card(card: dict, txns: list[dict] | None = None) -> str:
+    """`card` is what probe.card_details() read off the page; `txns` the rows read in the same
+    run (None before they are read: the unbilled spend is then left blank and a second call
+    with the rows fills it). Returns the account id it wrote."""
     last4 = card.get("last4")
     if not last4:
         raise ValueError("the card's last four digits are missing; nothing was saved")
@@ -71,20 +93,34 @@ def save_card(card: dict) -> str:
             conn.execute("UPDATE accounts SET display_name = ? WHERE id = ? AND display_name IS NULL",
                          (card["cardName"], account_id))
 
-    # The same shape set_card_cycle takes from HDFC. ICICI prints a credit
-    # as "+ ₹40 C.R.", which card_details() has already turned into -₹40,
-    # and unbilled purchases as the spend for the cycle.
+    # The same shape set_card_cycle takes from HDFC (see Model.billParts in the widget):
+    #   last_statement_amount / upcoming_payment_due = the generated bill ("Total amount due"),
+    #   unbilled_*                                   = spend since the bill closed,
+    #   total_outstanding                            = bill + unbilled,
+    #   minimum_due                                  = the least the bank accepts (not the due).
+    # ICICI prints a credit as "+ \u20b940 C.R.", which card_details() has already turned into -\u20b940.
+    billed = card.get("totalDue", "")
+    spent = _unbilled(card, txns) if not _is_credit(card) else ""
+    outstanding = billed
+    if billed and spent:
+        paise = (store.ingest.parse_money(billed) or 0) + (store.ingest.parse_money(spent) or 0)
+        outstanding = "\u20b9{:,.2f}".format(paise / 100)
     store.ingest.set_card_cycle(conn, account_id, {
         "name": card.get("cardName", ""),
-        "total_outstanding": card.get("totalDue", ""),
-        "upcoming_payment_due": card.get("totalDue", ""),
-        "unbilled_amount": card.get("spentThisCycle", "") if not _is_credit(card) else "",
+        "total_outstanding": outstanding,
+        "upcoming_payment_due": billed,
+        "unbilled_amount": spent,
+        "unbilled_purchases": spent,
+        # Sample day: the page does not print the closing day. Set the day of your own card here.
+        "billing_cycle": "5th of every month",
+        "due_text": card.get("dueText", ""),
+        "minimum_due": card.get("minimumDue", ""),
         # "NO DUES" only when the page really printed a zero due. A page that printed no
         # figure at all (a new layout) is unknown, never "no dues".
-        "payment_status": "" if not card.get("totalDue") else ("NO DUES" if _zero(card.get("totalDue")) else "AMOUNT DUE"),
+        "payment_status": "" if not billed else ("NO DUES" if _zero(billed) else "AMOUNT DUE"),
         "credit_limit_total": card.get("totalLimit", ""),
         "available_limit": card.get("availableLimit", ""),
-        "last_statement_amount": card.get("totalDue", ""),
+        "last_statement_amount": billed,
     })
     return account_id
 
