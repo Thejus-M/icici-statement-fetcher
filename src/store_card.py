@@ -50,11 +50,19 @@ def to_rows(txns: list[dict], last4: str) -> list[dict]:
 
 
 def save_transactions(account_id: str, txns: list[dict], last4: str) -> int:
-    """Returns how many rows were new. Nothing read means nothing written."""
+    """Returns how many settled rows were new. Nothing read means nothing written.
+    Settled rows are upserted. Pending (unsettled) rows are a snapshot: ingest.replace_unsettled drops
+    the pending rows this read no longer lists (a pending spend often settles at another amount, e.g. a
+    fuel surcharge, under a new id; without this the old pending row stayed as a second row)."""
     rows = to_rows(txns, last4)
     if not rows:
         return 0
-    return store.ingest.upsert_rows(store.conn(), account_id, rows)
+    settled = [r for r in rows if r["status"] == "settled"]
+    pending = [r for r in rows if r["status"] == "unsettled"]
+    n = store.ingest.upsert_rows(store.conn(), account_id, settled) if settled else 0
+    # only the pending rows inside the dates this read covered can be judged gone
+    store.ingest.replace_unsettled(store.conn(), account_id, pending, since=min(r["date"] for r in rows))
+    return n
 
 
 def _unbilled(card: dict, txns: list[dict] | None) -> str:
