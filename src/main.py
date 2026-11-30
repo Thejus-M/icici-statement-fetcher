@@ -28,7 +28,7 @@ from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import sync_playwright
 
 from . import browser as browser_mod
-from . import config, qr, store_card
+from . import config, popups, qr, store_card
 from .guard import ActionNeeded, FetchError, atomic_write_json, dump, fail, mask_digits, run_main
 from .probe import (_click, _text, card_details, dump_past_tab, load_all_transactions, open_menu, open_qr_tab,
                     date_leaves, wait_for_card_page, wait_for_login, wait_for_transactions)
@@ -113,13 +113,11 @@ def run() -> str:
             write_status("opening", "Opening ICICI…")
             page.goto(config.LOGIN_URL, wait_until="domcontentloaded")
             page.wait_for_timeout(4000)
-            # Only point the widget at a code that is actually there: with
-            # no qr path the popup stays shut and the message line carries
-            # the fallback, rather than the popup showing a broken image.
-            if open_qr_tab(page):
-                write_status("qr-ready", QR_MESSAGE, qr=str(qr.QR_PATH))
-            else:
-                write_status("qr-ready", "Scan the QR in the browser window.")
+            popups.dismiss(page)
+            # Headless there is no window to scan instead: no code, no run.
+            if not open_qr_tab(page):
+                fail(page, config.OUTPUT_DIR, "no-qr", "ICICI did not show a login QR")
+            write_status("qr-ready", QR_MESSAGE, qr=str(qr.QR_PATH))
             if not wait_for_login(
                     page,
                     on_qr=lambda path: write_status("qr-ready", QR_MESSAGE, qr=str(path)),
@@ -127,10 +125,12 @@ def run() -> str:
                     # instead: the code ICICI retired cannot be scanned, and
                     # saying so beats leaving it on screen.
                     on_expired=lambda: write_status(
-                        "qr-ready", "The login code expired. Fetch again.")):
+                        "qr-ready", "The login code expired. Fetch again."),
+                    on_tick=lambda: popups.dismiss(page)):
                 raise ActionNeeded("The QR was not scanned in time.")
 
             write_status("reading-card", "Reading the credit card…")
+            popups.dismiss(page)
             items = open_menu(page, CARD_MENU)
             target = next((i for i in items if CARD_ITEM.search(i)), None)
             if not target:
@@ -140,6 +140,7 @@ def run() -> str:
             # The page fills in in stages: wait for its content, not for a fixed time.
             if wait_for_card_page(page):
                 wait_for_transactions(page)
+            popups.dismiss(page)
 
             text = _text(page)
             card = card_details(text)

@@ -22,12 +22,14 @@ LOGIN_URL = os.environ.get(
 
 OUTPUT_DIR = PROJECT_ROOT / "output"
 
-# The window is shown by default: the QR has to be on screen for you to
-# scan it. Set ICICI_HEADED=0 once a session can be reused without one.
-HEADED = os.environ.get("ICICI_HEADED", "1") == "1"
+# Headless by default, like the other banks: the QR is screenshotted off
+# the page and shown in the widget. ICICI_HEADED=1 shows the window (debug).
+HEADED = os.environ.get("ICICI_HEADED", "0") == "1"
 
-# How long the probe waits for the scan before giving up, in seconds.
-LOGIN_TIMEOUT = float(os.environ.get("ICICI_LOGIN_TIMEOUT", "300"))
+# How long the run waits for the scan before giving up, in seconds. Long
+# enough for "Fetch all", where ICICI's QR waits behind HDFC's and Axis's
+# prompts; the page redraws expired codes on its own (probe.wait_for_login).
+LOGIN_TIMEOUT = float(os.environ.get("ICICI_LOGIN_TIMEOUT", "600"))
 
 ICICI_ACCOUNT_LAST4 = os.environ.get("ICICI_ACCOUNT_LAST4", "").strip()
 

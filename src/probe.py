@@ -40,7 +40,7 @@ from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 from playwright.sync_api import sync_playwright
 
 from . import browser as browser_mod
-from . import config, qr
+from . import config, popups, qr
 from .guard import read_line
 
 # Login is done when the page stops being the login page. Checked against
@@ -192,7 +192,19 @@ def _ask_for_a_new_code(page) -> bytes:
     return b""
 
 
-def open_qr_tab(page) -> bool:
+def open_qr_tab(page, tries: int = 3, pause_ms: int = 3000) -> bool:
+    """open_qr_tab_once, a few times: headless there is no window to fall
+    back on, so a slow first draw must not end the run."""
+    for attempt in range(tries):
+        if open_qr_tab_once(page):
+            return True
+        if attempt < tries - 1:
+            print(f"  no QR yet; trying again ({attempt + 2} of {tries}).", flush=True)
+            page.wait_for_timeout(pause_ms)
+    return False
+
+
+def open_qr_tab_once(page) -> bool:
     """Switches the login form to its QR tab and publishes the code for the
     widget as output/qr.png (see qr.publish). False when the tab or the code
     never appeared — the run can still go on, you just log in whichever way
@@ -346,8 +358,16 @@ def _click(locator, what: str) -> bool:
         target.click(timeout=6000)
         return True
     except (PlaywrightError, PlaywrightTimeoutError) as exc:
-        print(f"    click refused ({str(exc).splitlines()[0][:60]}), dispatching it directly",
+        print(f"    click refused ({str(exc).splitlines()[0][:60]}); closing popups and trying again",
               flush=True)
+    # Most refusals are a modal over the page: close it and click for real.
+    if popups.dismiss(target.page):
+        try:
+            target.click(timeout=6000)
+            return True
+        except (PlaywrightError, PlaywrightTimeoutError):
+            pass
+    print("    dispatching the click directly", flush=True)
     try:
         target.evaluate("el => el.click()")
         return True
@@ -406,7 +426,8 @@ def back_to_overview(page) -> bool:
 
 
 def wait_for_login(page, on_qr: Callable[[Path], None] | None = None,
-                   on_expired: Callable[[], None] | None = None) -> bool:
+                   on_expired: Callable[[], None] | None = None,
+                   on_tick: Callable[[], None] | None = None) -> bool:
     """Blocks while you scan the QR. Returns False if the wait runs out.
 
     ICICI expires the code on its own timer and redraws the canvas, so the
@@ -436,6 +457,8 @@ def wait_for_login(page, on_qr: Callable[[Path], None] | None = None,
     empty_polls = revivals = 0
     expired = False
     while time.monotonic() < deadline:
+        if on_tick is not None:
+            on_tick()   # popups: a nag over the login form hides the code
         # The canvas is only screenshotted while this is still the login
         # page. _QR_CANVAS matches any <canvas>, and the dashboard behind
         # the login has charts: a check that threw mid-navigation would

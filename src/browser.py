@@ -2,9 +2,8 @@
 Chromium's full headless mode, the automation flag off, a regular desktop
 Chrome user-agent and a desktop viewport.
 
-Unlike the others this one runs **headed by default** — login is a QR code
-you scan off the screen with the iMobile app, so the window has to be
-visible. ICICI_HEADED=0 turns that off once a run no longer needs a scan.
+Headless by default: the login QR is screenshotted off the page and shown
+in the widget (see qr.publish). ICICI_HEADED=1 shows the window, for debugging.
 """
 from __future__ import annotations
 
