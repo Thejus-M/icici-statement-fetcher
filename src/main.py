@@ -29,8 +29,9 @@ from playwright.sync_api import sync_playwright
 
 from . import browser as browser_mod
 from . import config, popups, qr, store_card
+from .password_login import MESSAGES as PASSWORD_MESSAGES, password_login
 from .guard import ActionNeeded, FetchError, atomic_write_json, dump, fail, mask_digits, run_main
-from .probe import (_click, _text, card_details, dump_past_tab, load_all_transactions, open_menu, open_qr_tab,
+from .probe import (_LOGGED_IN_TEXT, _LOGGED_OUT_URL, _click, _text, card_details, dump_past_tab, load_all_transactions, open_menu, open_qr_tab,
                     date_leaves, wait_for_card_page, wait_for_login, wait_for_transactions)
 
 CARD_MENU = "CARDS"
@@ -98,6 +99,43 @@ def check_transactions(card: dict, txns: list[dict], complete: bool, page_has_da
     return warnings
 
 
+# why the password login did not work this run (shown with the QR)
+_password_note = [""]
+
+
+def is_logged_in(page) -> bool:
+    """The same test the QR wait uses: off the login page, or the dashboard's words on it."""
+    try:
+        return not _LOGGED_OUT_URL.search(page.url) or bool(_LOGGED_IN_TEXT.search(page.locator("body").inner_text()))
+    except PlaywrightError:
+        return False
+
+
+def logged_in_with_password(page) -> bool:
+    """With ICICI_USER_ID and ICICI_PASSWORD in .env: log in on the User ID tab. True when that worked.
+    When ICICI asks for a CAPTCHA or an OTP, or refuses the password, the status says so and False sends
+    the run to the QR login (the page is reloaded first, so the QR tab starts clean)."""
+    if not (config.ICICI_USER_ID and config.ICICI_PASSWORD):
+        return False
+    if config.env_readable_by_others():
+        print("WARNING: .env holds the ICICI password and other users can read it: run chmod 600 .env", file=sys.stderr)
+    write_status("logging-in", "Logging in to ICICI with your user ID…")
+    state = password_login(page, config.ICICI_USER_ID, config.ICICI_PASSWORD, is_logged_in,
+                           save_page=lambda step: dump(page, config.OUTPUT_DIR, step))
+    if state == "in":
+        print("  logged in with the user ID and password.", flush=True)
+        page.wait_for_timeout(2500)  # let the dashboard settle
+        return True
+    message = PASSWORD_MESSAGES.get(state, PASSWORD_MESSAGES["timeout"])
+    _password_note[0] = message
+    print(f"  password login: {state}. {message}", flush=True)
+    write_status("opening", message)
+    page.goto(config.LOGIN_URL, wait_until="domcontentloaded")
+    page.wait_for_timeout(4000)
+    popups.dismiss(page)
+    return False
+
+
 def run() -> str:
     with sync_playwright() as playwright:
         browser = browser_mod.launch(playwright)
@@ -114,20 +152,25 @@ def run() -> str:
             page.goto(config.LOGIN_URL, wait_until="domcontentloaded")
             page.wait_for_timeout(4000)
             popups.dismiss(page)
-            # Headless there is no window to scan instead: no code, no run.
-            if not open_qr_tab(page):
-                fail(page, config.OUTPUT_DIR, "no-qr", "ICICI did not show a login QR")
-            write_status("qr-ready", QR_MESSAGE, qr=str(qr.QR_PATH))
-            if not wait_for_login(
-                    page,
-                    on_qr=lambda path: write_status("qr-ready", QR_MESSAGE, qr=str(path)),
-                    # No qr path, so the popup closes and this line shows
-                    # instead: the code ICICI retired cannot be scanned, and
-                    # saying so beats leaving it on screen.
-                    on_expired=lambda: write_status(
-                        "qr-ready", "The login code expired. Fetch again."),
-                    on_tick=lambda: popups.dismiss(page)):
-                raise ActionNeeded("The QR was not scanned in time.")
+            # The user ID and password from .env first; the QR when they are not set or ICICI wants more.
+            why_qr = ""
+            if not logged_in_with_password(page):
+                why_qr = _password_note[0]
+                # Headless there is no window to scan instead: no code, no run.
+                if not open_qr_tab(page):
+                    fail(page, config.OUTPUT_DIR, "no-qr", "ICICI did not show a login QR")
+                qr_message = (why_qr + " " if why_qr else "") + QR_MESSAGE
+                write_status("qr-ready", qr_message, qr=str(qr.QR_PATH))
+                if not wait_for_login(
+                        page,
+                        on_qr=lambda path: write_status("qr-ready", qr_message, qr=str(path)),
+                        # No qr path, so the popup closes and this line shows
+                        # instead: the code ICICI retired cannot be scanned, and
+                        # saying so beats leaving it on screen.
+                        on_expired=lambda: write_status(
+                            "qr-ready", "The login code expired. Fetch again."),
+                        on_tick=lambda: popups.dismiss(page)):
+                    raise ActionNeeded("The QR was not scanned in time.")
 
             write_status("reading-card", "Reading the credit card…")
             popups.dismiss(page)
