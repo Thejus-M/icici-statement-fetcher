@@ -28,7 +28,7 @@ from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import sync_playwright
 
 from . import browser as browser_mod
-from . import config, popups, qr, store_card
+from . import config, popups, qr, snapshot, store_card
 from .password_login import MESSAGES as PASSWORD_MESSAGES, password_login
 from .guard import ActionNeeded, FetchError, atomic_write_json, dump, fail, mask_digits, run_main
 from .probe import (_LOGGED_IN_TEXT, _LOGGED_OUT_URL, _click, _text, card_details, dump_past_tab, load_all_transactions, open_menu, open_qr_tab,
@@ -212,8 +212,10 @@ def run() -> str:
             note = (f" Not read: {', '.join(missing)}. The page text is in the run log and the page is saved in "
                     "output/debug/.") if missing else ""
             warn = (" Warning: " + " ".join(warnings)) if warnings else ""
+            # Last: page dumps for readers not written yet. Never raises.
+            snap_note = " " + snapshot.snapshot(page, dump, config.OUTPUT_DIR)
             return (f"ICICI: {card.get('cardName', 'card')} ••{card['last4']} — "
-                    f"{due} due, limit {limit}, {len(txns)} unique transactions read ({new} new). {past_note}{note}{warn}")
+                    f"{due} due, limit {limit}, {len(txns)} unique transactions read ({new} new). {past_note}{note}{warn}{snap_note}")
         finally:
             # The login code is a credential: it goes whether the run
             # succeeded, failed or was cancelled.
