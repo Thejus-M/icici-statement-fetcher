@@ -20,6 +20,7 @@ asks for an OTP for the privilege).
 """
 from __future__ import annotations
 
+import os
 import re
 import sys
 from datetime import datetime
@@ -28,7 +29,7 @@ from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import sync_playwright
 
 from . import browser as browser_mod
-from . import config, popups, qr, snapshot, store_card
+from . import config, popups, qr, snapshot, store, store_card
 from .password_login import MESSAGES as PASSWORD_MESSAGES, password_login
 from .guard import ActionNeeded, FetchError, atomic_write_json, dump, fail, mask_digits, run_main
 from .probe import (_LOGGED_IN_TEXT, _LOGGED_OUT_URL, _click, _text, card_details, dump_past_tab, load_all_transactions, open_menu, open_qr_tab,
@@ -136,6 +137,10 @@ def logged_in_with_password(page) -> bool:
     return False
 
 
+# --all (or ICICI_ALL=1, the icici-fetch-all command): read every row the card page still lists.
+FULL_HISTORY = "--all" in sys.argv[1:] or os.environ.get("ICICI_ALL") == "1"
+
+
 def run() -> str:
     with sync_playwright() as playwright:
         browser = browser_mod.launch(playwright)
@@ -197,10 +202,19 @@ def run() -> str:
                 fail(page, config.OUTPUT_DIR, "card-number", "The credit card page did not show a card number")
 
             account_id = store_card.save_card(card)
-            txns, complete = load_all_transactions(page)
+            # --all: press VIEW MORE until the list ends, with no age limit
+            txns, complete = (load_all_transactions(page, max_clicks=1000, max_age_days=10**6) if FULL_HISTORY
+                              else load_all_transactions(page))
             warnings = check_transactions(card, txns, complete, page_has_dates=bool(date_leaves(page)))
             new = store_card.save_transactions(account_id, txns, card["last4"])
             store_card.save_card(card, txns)        # second write: the unbilled spend, now the rows are known
+            history = ""
+            if FULL_HISTORY:
+                if complete:  # the list ended by itself: every row the page gives is saved
+                    first = store.ingest.mark_full_history(store.conn(), account_id)
+                    history = f" Full history from {first}." if first else ""
+                else:
+                    history = " Full history NOT complete: the list did not reach its end."
             past, why = dump_past_tab(page, dump, config.OUTPUT_DIR)
             past_note = (f"PAST tab saved (output/{past})." if past else f"PAST tab not saved ({why}).")
             print(f"({past_note})", flush=True)
@@ -215,7 +229,7 @@ def run() -> str:
             # Last: page dumps for readers not written yet. Never raises.
             snap_note = " " + snapshot.snapshot(page, dump, config.OUTPUT_DIR)
             return (f"ICICI: {card.get('cardName', 'card')} ••{card['last4']} — "
-                    f"{due} due, limit {limit}, {len(txns)} unique transactions read ({new} new). {past_note}{note}{warn}{snap_note}")
+                    f"{due} due, limit {limit}, {len(txns)} unique transactions read ({new} new). {past_note}{history}{note}{warn}{snap_note}")
         finally:
             # The login code is a credential: it goes whether the run
             # succeeded, failed or was cancelled.
