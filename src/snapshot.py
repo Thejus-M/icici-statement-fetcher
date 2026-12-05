@@ -98,6 +98,34 @@ def _pill_last4(page) -> list[str]:
     return out
 
 
+def _previous_statement_probe(s: "_Snap", last4: str) -> None:
+    """Opens DOWNLOAD PREVIOUS STATEMENT (XLS chosen) and saves what it shows:
+    the period choices for the XLS reader. Downloads nothing. Never raises."""
+    page = s.page
+    try:
+        xls = page.get_by_text(re.compile(r"^\s*XLS\s*$"))
+        if xls.count():
+            _click(xls.first, "XLS")
+            page.wait_for_timeout(800)
+        link = page.get_by_text(re.compile(r"download previous statement", re.I))
+        if not link.count():
+            _log(f"card ••{last4}: no DOWNLOAD PREVIOUS STATEMENT link")
+            return
+        _click(link.first, "DOWNLOAD PREVIOUS STATEMENT")
+        page.wait_for_timeout(4000)
+        popups_text = page.evaluate("""() => [...document.querySelectorAll('mat-dialog-container, [role=dialog], .modal, .cdk-overlay-pane')]
+            .map(e => e.innerText).join(' || ')""")
+        _log(f"card ••{last4} previous-statement dialog: " + re.sub(r"\d{6,}", "#", popups_text)[:1500])
+        selects = page.evaluate("""() => [...document.querySelectorAll('select, mat-select, [role=listbox], [role=combobox]')]
+            .map(e => (e.getAttribute('aria-label')||e.id||e.className) + ': ' + (e.innerText||'').slice(0,300))""")
+        _log(f"card ••{last4} previous-statement pickers: {selects}")
+        s.dump(f"card-{last4}-previous-statement")
+        page.keyboard.press("Escape")
+        page.wait_for_timeout(800)
+    except Exception as exc:
+        _log(f"card ••{last4} previous-statement probe: {exc!r}"[:200])
+
+
 def _cards(s: _Snap) -> str:
     page = s.page
     if not page.locator(PILLS).count():
@@ -124,6 +152,7 @@ def _cards(s: _Snap) -> str:
             opened, why = _open_tab(page, _PAST_TAB_TEXT, "PAST")
             if opened:
                 s.dump(f"card-{last4}-past")
+                _previous_statement_probe(s, last4)
                 _open_tab(page, _CURRENT_TAB_TEXT, "CURRENT", waits=(4, 3, 3))
             else:
                 _log(f"card ••{last4} PAST tab not opened: {why}")
