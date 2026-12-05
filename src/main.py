@@ -29,7 +29,7 @@ from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import sync_playwright
 
 from . import browser as browser_mod
-from . import config, popups, qr, snapshot, store, store_card
+from . import config, popups, qr, snapshot, statements, store, store_card
 from .password_login import MESSAGES as PASSWORD_MESSAGES, password_login
 from .guard import ActionNeeded, FetchError, atomic_write_json, dump, fail, mask_digits, run_main
 from .probe import (_LOGGED_IN_TEXT, _LOGGED_OUT_URL, _click, _text, card_details, dump_past_tab, load_all_transactions, open_menu, open_qr_tab,
@@ -228,6 +228,11 @@ def run() -> str:
             warn = (" Warning: " + " ".join(warnings)) if warnings else ""
             # Last: page dumps for readers not written yet. Never raises.
             snap_note = " " + snapshot.snapshot(page, dump, config.OUTPUT_DIR)
+            # The snapshot downloads every past statement CSV it does not have yet
+            # (src/statements.py); all of them on disk are saved here.
+            read, fresh = statements.save_all(account_id, card["last4"], config.OUTPUT_DIR / "statements")
+            if read:
+                snap_note += f" Statements: {read} rows ({fresh} new)."
             return (f"ICICI: {card.get('cardName', 'card')} ••{card['last4']} — "
                     f"{due} due, limit {limit}, {len(txns)} unique transactions read ({new} new). {past_note}{history}{note}{warn}{snap_note}")
         finally:

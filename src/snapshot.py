@@ -111,8 +111,43 @@ def _previous_statement_probe(s: "_Snap", last4: str) -> None:
         if not link.count():
             _log(f"card ••{last4}: no DOWNLOAD PREVIOUS STATEMENT link")
             return
-        _click(link.first, "DOWNLOAD PREVIOUS STATEMENT")
-        page.wait_for_timeout(4000)
+        # The click may start a file download straight away, which tears down the
+        # page context; catch that download and keep the file for the XLS reader.
+        try:
+            with page.expect_download(timeout=10000) as dl_info:
+                _click(link.first, "DOWNLOAD PREVIOUS STATEMENT")
+            dl = dl_info.value
+            out = s.output_dir / "statements"
+            out.mkdir(parents=True, exist_ok=True)
+            dest = out / f"{last4}-{time.strftime('%Y%m%d-%H%M%S')}-{dl.suggested_filename}"
+            dl.save_as(dest)
+            _log(f"card ••{last4} previous statement downloaded: output/statements/{dest.name}")
+            page.wait_for_load_state("domcontentloaded")
+            page.wait_for_timeout(2000)
+        except Exception as exc:  # noqa: BLE001 - no download: a dialog opened instead
+            _log(f"card ••{last4} no direct download ({_short(exc)}); reading the dialog")
+            page.wait_for_load_state("domcontentloaded")
+            # The click opens a new route that renders slowly; wait for real text.
+            for n in range(30):
+                try:
+                    text = page.evaluate("() => document.body ? document.body.innerText : ''") or ""
+                except Exception:  # noqa: BLE001 - still navigating
+                    text = ""
+                if n % 5 == 0:
+                    _log(f"card ••{last4} wait {n}s url={page.url} text={len(text.strip())}")
+                if len(text.strip()) > 200:
+                    break
+                page.wait_for_timeout(1000)
+            _log(f"card ••{last4} after click: url={page.url} tabs={len(page.context.pages)}")
+            for i, other in enumerate(page.context.pages):
+                if other is not page:
+                    _log(f"card ••{last4} other tab {i}: {other.url}")
+                    try:
+                        other.wait_for_load_state("domcontentloaded")
+                        other.wait_for_timeout(5000)
+                        s._dump(other, s.output_dir, f"snap-card-{last4}-prevstmt-tab{i}", keep=KEEP)
+                    except Exception as exc2:  # noqa: BLE001
+                        _log(f"tab {i} dump failed: {_short(exc2)}")
         popups_text = page.evaluate("""() => [...document.querySelectorAll('mat-dialog-container, [role=dialog], .modal, .cdk-overlay-pane')]
             .map(e => e.innerText).join(' || ')""")
         _log(f"card ••{last4} previous-statement dialog: " + re.sub(r"\d{6,}", "#", popups_text)[:1500])
@@ -120,6 +155,9 @@ def _previous_statement_probe(s: "_Snap", last4: str) -> None:
             .map(e => (e.getAttribute('aria-label')||e.id||e.className) + ': ' + (e.innerText||'').slice(0,300))""")
         _log(f"card ••{last4} previous-statement pickers: {selects}")
         s.dump(f"card-{last4}-previous-statement")
+        from . import statements
+        files = statements.download_all(page, last4, s.output_dir / "statements")
+        _log(f"card ••{last4}: {len(files)} statement CSV(s) on disk")
         page.keyboard.press("Escape")
         page.wait_for_timeout(800)
     except Exception as exc:
