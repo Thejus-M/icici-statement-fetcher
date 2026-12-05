@@ -15,4 +15,9 @@ if [[ ! -x "$PROJECT/.venv/bin/python" ]]; then
 fi
 
 cd "$PROJECT"
+# The password lives in penniwise's secret store (as the widget runs it).
+PW="$HOME/.local/bin/penniwise"
+if [[ -x "$PW" ]]; then
+  exec "$PW" with-secrets icici .venv/bin/python -m src.main "$@"
+fi
 exec .venv/bin/python -m src.main "$@"
