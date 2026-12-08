@@ -14,8 +14,9 @@ from __future__ import annotations
 import hashlib
 import re
 from collections import Counter
+from pathlib import Path
 
-from . import store
+from . import config, store
 
 
 def _network(card_name: str | None) -> str | None:
@@ -85,6 +86,24 @@ def _unbilled(card: dict, txns: list[dict] | None) -> str:
     return "\u20b9{:,.2f}".format(max(paise, 0) / 100)
 
 
+def billing_cycle(name: str, last4: str, folder: Path | None = None) -> str:
+    """The day this card's bill closes; the card page does not say. The Platinum card: the 5th (sample,
+    2026-11-12). Any other: the day its newest downloaded statement period ends
+    ("<last4>-3-9-2026-2-10-2026.csv" ends 2-10-2026). Not known: "" (no next bill date is shown)."""
+    if "platinum" in name.lower():
+        return "5th of every month"
+    ends = []
+    for f in (folder or config.OUTPUT_DIR / "statements").glob(f"{last4}-*.csv"):
+        parts = f.stem.split("-")
+        if len(parts) == 7 and all(p.isdigit() for p in parts):
+            ends.append((int(parts[6]), int(parts[5]), int(parts[4])))
+    if not ends:
+        return ""
+    day = max(ends)[2]
+    suffix = "th" if 11 <= day % 100 <= 13 else {1: "st", 2: "nd", 3: "rd"}.get(day % 10, "th")
+    return f"{day}{suffix} of every month"
+
+
 def save_card(card: dict, txns: list[dict] | None = None) -> str:
     """`card` is what probe.card_details() read off the page; `txns` the rows read in the same
     run (None before they are read: the unbilled spend is then left blank and a second call
@@ -119,8 +138,7 @@ def save_card(card: dict, txns: list[dict] | None = None) -> str:
         "upcoming_payment_due": billed,
         "unbilled_amount": spent,
         "unbilled_purchases": spent,
-        # Sample day: the page does not print the closing day. Set the day of your own card here.
-        "billing_cycle": "5th of every month",
+        "billing_cycle": billing_cycle(card.get("cardName", ""), last4),
         "due_text": card.get("dueText", ""),
         "minimum_due": card.get("minimumDue", ""),
         # "NO DUES" only when the page really printed a zero due. A page that printed no
