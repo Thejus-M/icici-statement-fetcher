@@ -123,8 +123,14 @@ def test_save_card_and_rows_into_a_temp_db(tmp_path, monkeypatch):
     amounts = sorted(r[0] for r in conn.execute("SELECT amount_paise FROM transactions WHERE account_id = ?", (aid,)))
     assert amounts == [-41000, 1421346]
     cyc = conn.execute("SELECT * FROM card_cycles WHERE account_id = ?", (aid,)).fetchone()
-    assert cyc["credit_limit_paise"] == 15000000 and cyc["unbilled_paise"] == 1159681
+    # no rows read yet: the unbilled spend is unknown, never the page's "Total spent" (that is the bill)
+    assert cyc["credit_limit_paise"] == 15000000 and cyc["unbilled_paise"] is None
     assert cyc["payment_status"] == "NO DUES"
+    # with the rows: only the Unbilled ones count, a refund lowers the spend
+    store_card.save_card(card, [_txn("TEA PLACE", 245, status="Unbilled"), _txn("ZOMATO", 790.5, status="Unbilled"),
+                                _txn("ZOMATO", 100, "credit", status="Unbilled"), _txn("THE PAPER KITCHEN", 410)])
+    cyc = conn.execute("SELECT * FROM card_cycles WHERE account_id = ?", (aid,)).fetchone()
+    assert cyc["unbilled_paise"] == 23500 + 80050 - 10000
 
 
 def test_check_transactions_sum_and_warnings(capsys):
